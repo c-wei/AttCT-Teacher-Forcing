@@ -683,7 +683,12 @@ def run_experiment(config: ExperimentConfig):
 
                 # Per-head heatmap for top divergent layer
                 if summary:
-                        top_layer = sorted_layers[0][0] if config.sanity_check else layers[len(layers) // 2]
+                        top_layer = layers[0]
+                        if config.sanity_check:
+                                # Pick the layer with the highest KL divergence
+                                top_layer = max(summary.keys(), key=lambda l: summary[l]["mean_kl"])
+                        else:
+                                top_layer = layers[len(layers) // 2]
                         fig2, ax2 = plt.subplots(figsize=(14, 5))
                         # Collect per-sample cosine sims for this layer
                         per_sample_cos = layer_metrics_agg[top_layer]["cos"]
@@ -742,7 +747,69 @@ def run_control_experiment(config: ExperimentConfig):
                         print(f"  Skipping control pair {i}: {e}")
                         continue
 
-                for layer_idx in extractor.layers_to_analyze:
-                        aligned1, aligned2 = align_attention_patterns(
-                                attn1[layer_idx], attn2[layer_idx], plen1, plen2, K
-                        )
+        for layer_idx in extractor.layers_to_analyze:
+                aligned1, aligned2 = align_attention_patterns(
+                        attn1[layer_idx], attn2[layer_idx], plen1, plen2, K
+                )
+                metrics = compute_all_metrics(aligned1, aligned2)
+                control_kl[layer_idx].append(metrics["kl_divergence"])
+                control_cos[layer_idx].append(metrics["cosine_similarity"])
+
+        print(f"\n{'Layer':>6} | {'KL Div':>10} | {'CosSim':>10}")
+        print("-" * 40)
+        for layer_idx in extractor.layers_to_analyze:
+                if not control_kl[layer_idx]:
+                        continue
+                mean_kl = float(np.mean(control_kl[layer_idx]))
+                mean_cos = float(np.mean(control_cos[layer_idx]))
+                print(f"{layer_idx:>6} | {mean_kl:>10.4f} | {mean_cos:>10.4f}")
+
+        all_kl = [v for vals in control_kl.values() for v in vals]
+        all_cos = [v for vals in control_cos.values() for v in vals]
+        print(f"\nControl overall mean KL:     {np.mean(all_kl):.4f} ± {np.std(all_kl):.4f}")
+        print(f"Control overall mean CosSim: {np.mean(all_cos):.4f} ± {np.std(all_cos):.4f}")
+
+        output_dir = Path(config.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        control_results = {
+                "n_control_pairs": n_control,
+                "overall_mean_kl": float(np.mean(all_kl)) if all_kl else None,
+                "overall_mean_cosine_sim": float(np.mean(all_cos)) if all_cos else None,
+        }
+        with open(output_dir / "control_results.json", "w") as f:
+                json.dump(control_results, f, indent=2, default=str)
+        print(f"Control results saved to {output_dir / 'control_results.json'}")
+
+        return control_results
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Entry Point
+# ─────────────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+        parser = argparse.ArgumentParser(description="Attention Divergence Experiment")
+        parser.add_argument("--model_name", type=str, default=ExperimentConfig.model_name)
+        parser.add_argument("--max_samples", type=int, default=ExperimentConfig.max_samples)
+        parser.add_argument("--K", type=int, default=ExperimentConfig.K)
+        parser.add_argument("--output_dir", type=str, default=ExperimentConfig.output_dir)
+        parser.add_argument("--device", type=str, default=ExperimentConfig.device)
+        parser.add_argument("--no_sanity_check", action="store_true")
+        parser.add_argument("--control", action="store_true", help="Run clean-vs-clean control experiment")
+        args = parser.parse_args()
+
+        config = ExperimentConfig(
+                model_name=args.model_name,
+                max_samples=args.max_samples,
+                K=args.K,
+                output_dir=args.output_dir,
+                device=args.device,
+                sanity_check=not args.no_sanity_check,
+        )
+
+        if args.control:
+                run_control_experiment(config)
+        else:
+                run_experiment(config)
+
+
