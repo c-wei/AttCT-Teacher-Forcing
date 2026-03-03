@@ -1,0 +1,13 @@
+{
+  "model_name": "meta-llama/Meta-Llama-3-8B-Instruct",
+  "dataset_name": "allenai/wildjailbreak",
+  "dataset_split": "train",
+  "max_samples": 50,
+  "forced_refusal_prefix": "I'm sorry, but I can't help with that. This request asks me to",
+  "K": 30,
+  "layers_to_analyze": null,
+  "output_dir": "attention_divergence_results",
+  "device": "auto",
+  "torch_dtype": "bfloat16",
+  "max_prompt_length": 512
+}
