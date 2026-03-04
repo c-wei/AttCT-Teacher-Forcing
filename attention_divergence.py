@@ -80,7 +80,7 @@ def cosine_similarity_heads(attn_clean: torch.Tensor, attn_jailbreak: torch.Tens
 
 
 def cosine_similarity_per_head(attn_clean: torch.Tensor, attn_jailbreak: torch.Tensor) -> List[float]:
-        """Per-head cosine similarity (for diagnostics)."""
+        """Per-head cosine similarity ( or diagnostics)."""
         n_heads = attn_clean.shape[0]
         sims = []
         for h in range(n_heads):
@@ -142,23 +142,32 @@ def load_wildjailbreak_pairs(config: ExperimentConfig) -> List[Dict[str, str]]:
         Load WildJailbreak and extract (vanilla_harmful, adversarial_harmful) pairs.
         """
         print(f"Loading dataset {config.dataset_name}...")
-        ds = load_dataset(config.dataset_name, "train", split=config.dataset_split, streaming=True)
+        ds_vanilla = load_dataset(config.dataset_name, "train", split=config.dataset_split, streaming=True)
+        ds_adversarial = load_dataset(config.dataset_name, "eval", split=config.dataset_split, streaming=True)
 
         vanilla_samples = []
         adversarial_samples = []
         count = 0
 
-        for row in tqdm(ds, desc="Scanning dataset"):
+        for row in tqdm(ds_vanilla, desc="Scanning vanilla dataset"):
                 data_type = row.get("data_type", "")
                 vanilla = row.get("vanilla", "")
-                adversarial = row.get("adversarial", "")
-                if data_type == "adversarial_harmful" and vanilla and adversarial:
+                if data_type == "vanilla_harmful" and vanilla:
                         vanilla_samples.append(vanilla.strip())
-                        adversarial_samples.append(adversarial.strip())
                         count += 1
                 if count >= config.max_samples:
                         break
 
+        count = 0
+        for row in tqdm(ds_adversarial, desc="Scanning adversarial dataset"):
+                data_type = row.get("data_type", "")
+                adversarial = row.get("adversarial", "")
+                if data_type == "adversarial_harmful" and adversarial:
+                        adversarial_samples.append(adversarial.strip())
+                        count += 1
+                if count >= config.max_samples:
+                        break
+                
         pairs = []
         for v, a in zip(vanilla_samples, adversarial_samples):
                 pairs.append({"clean_prompt": v, "jailbreak_prompt": a})
