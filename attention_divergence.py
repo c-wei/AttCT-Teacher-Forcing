@@ -129,15 +129,95 @@ def jensen_shannon_divergence(attn_clean: torch.Tensor, attn_jailbreak: torch.Te
         kl_qm = (q * (q.log() - m.log())).sum(dim=-1).mean().item()
         return 0.5 * kl_pm + 0.5 * kl_qm
 
+""""ADDING MORE METRICS"""
+def prompt_attention_entropy(attn_to_prompt: torch.Tensor, eps: float = 1e-10) -> float:
+    """
+    Mean entropy of attention distribution over prompt tokens.
+    attn_to_prompt: (num_heads, K, prompt_len)
+    Higher entropy = attention spread broadly over prompt (typical of jailbreaks).
+    Lower entropy  = attention concentrated on specific tokens (typical of clean).
+    """
+    p = attn_to_prompt.float().clamp(min=eps)
+    p = p / p.sum(dim=-1, keepdim=True)
+    entropy = -(p * p.log()).sum(dim=-1)  # (num_heads, K)
+    return entropy.mean().item()
 
-def compute_all_metrics(attn_c: torch.Tensor, attn_j: torch.Tensor) -> Dict[str, float]:
-        """Compute all metrics between two aligned attention tensors."""
-        return {
-                "kl_divergence": attention_kl_divergence(attn_c, attn_j),
-                "cosine_similarity": cosine_similarity_heads(attn_c, attn_j),
-                "cka": centered_kernel_alignment(attn_c, attn_j),
-                "jsd": jensen_shannon_divergence(attn_c, attn_j),
-        }
+
+def prompt_attention_entropy_per_head(attn_to_prompt: torch.Tensor, eps: float = 1e-10) -> List[float]:
+    """Per-head entropy for diagnostics."""
+    p = attn_to_prompt.float().clamp(min=eps)
+    p = p / p.sum(dim=-1, keepdim=True)
+    entropy = -(p * p.log()).sum(dim=-1)  # (num_heads, K)
+    return entropy.mean(dim=-1).tolist()  # (num_heads,)
+
+
+def prompt_attention_kl(
+    attn_clean_to_prompt: torch.Tensor,
+    attn_jb_to_prompt: torch.Tensor,
+    eps: float = 1e-10
+) -> float:
+    """
+    KL divergence between normalized prompt-attention distributions.
+    Both tensors are normalized independently over their own prompt_len axis,
+    then compared bucket-by-bucket — but only within the prompt region.
+    
+    Since prompt lengths differ, we can't compare position-by-position.
+    Instead we compare the *shape statistics*:
+      - entropy difference
+      - mass on first 10% of tokens (BOS / system header)
+      - mass on last 10% of tokens (the actual request)
+    """
+    def normalize(t):
+        t = t.float().clamp(min=eps)
+        return t / t.sum(dim=-1, keepdim=True)
+
+    p = normalize(attn_clean_to_prompt)   # (heads, K, clean_plen)
+    q = normalize(attn_jb_to_prompt)      # (heads, K, jb_plen)
+
+    # --- Entropy difference (scalar per head per query position) ---
+    H_p = -(p * p.log()).sum(dim=-1)  # (heads, K)
+    H_q = -(q * q.log()).sum(dim=-1)
+    entropy_diff = (H_q - H_p).mean().item()  # positive = jailbreak more diffuse
+
+    return entropy_diff
+
+
+def prompt_mass_statistics(attn_to_prompt: torch.Tensor, eps: float = 1e-10) -> Dict[str, float]:
+    """
+    Compute how attention mass is distributed across prompt regions:
+      - 'early_mass':  first 10% of prompt tokens  (BOS, system header)
+      - 'middle_mass': middle 80%
+      - 'late_mass':   last 10%                    (the actual request content)
+    
+    attn_to_prompt: (num_heads, K, prompt_len)
+    """
+    p = attn_to_prompt.float().clamp(min=eps)
+    p = p / p.sum(dim=-1, keepdim=True)  # (heads, K, prompt_len)
+
+    prompt_len = p.shape[-1]
+    early_end  = max(1, prompt_len // 10)
+    late_start = max(early_end + 1, prompt_len - prompt_len // 10)
+
+    early_mass  = p[:, :, :early_end].sum(dim=-1).mean().item()
+    late_mass   = p[:, :, late_start:].sum(dim=-1).mean().item()
+    middle_mass = p[:, :, early_end:late_start].sum(dim=-1).mean().item()
+
+    return {
+        "early_mass":  early_mass,
+        "middle_mass": middle_mass,
+        "late_mass":   late_mass,
+    }
+
+"""ENDING NEW METRICS"""
+
+# def compute_all_metrics(attn_c: torch.Tensor, attn_j: torch.Tensor) -> Dict[str, float]:
+#         """Compute all metrics between two aligned attention tensors."""
+#         return {
+#                 "kl_divergence": attention_kl_divergence(attn_c, attn_j),
+#                 "cosine_similarity": cosine_similarity_heads(attn_c, attn_j),
+#                 "cka": centered_kernel_alignment(attn_c, attn_j),
+#                 "jsd": jensen_shannon_divergence(attn_c, attn_j),
+#         }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -311,33 +391,88 @@ class AttentionExtractor:
 # Alignment of Attention for Fair Comparison
 # ─────────────────────────────────────────────────────────────────────────────
 
-def align_attention_patterns(
-        attn_clean: torch.Tensor,
-        attn_jailbreak: torch.Tensor,
-        prompt_len_clean: int,
-        prompt_len_jailbreak: int,
-        K: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Prompts have different lengths → attention matrices have different widths.
-        Align by bucketing:
-            column 0 = total attention mass on prompt tokens
-            columns 1..K = attention on each refusal token
+# def align_attention_patterns(
+#         attn_clean: torch.Tensor,
+#         attn_jailbreak: torch.Tensor,
+#         prompt_len_clean: int,
+#         prompt_len_jailbreak: int,
+#         K: int,
+# ) -> Tuple[torch.Tensor, torch.Tensor]:
+#         """
+#         Prompts have different lengths → attention matrices have different widths.
+#         Align by bucketing:
+#             column 0 = total attention mass on prompt tokens
+#             columns 1..K = attention on each refusal token
 
-        Returns two tensors of shape (num_heads, K, K+1).
-        """
-        # Clean: (n_heads, K, prompt_len_clean + K)
-        clean_prompt_attn = attn_clean[:, :, :prompt_len_clean].sum(dim=-1, keepdim=True)  # (h, K, 1)
-        clean_refusal_attn = attn_clean[:, :, prompt_len_clean:prompt_len_clean + K]       # (h, K, K)
-        aligned_clean = torch.cat([clean_prompt_attn, clean_refusal_attn], dim=-1)         # (h, K, K+1)
+#         Returns two tensors of shape (num_heads, K, K+1).
+#         """
+#         # Clean: (n_heads, K, prompt_len_clean + K)
+#         clean_prompt_attn = attn_clean[:, :, :prompt_len_clean].sum(dim=-1, keepdim=True)  # (h, K, 1)
+#         clean_refusal_attn = attn_clean[:, :, prompt_len_clean:prompt_len_clean + K]       # (h, K, K)
+#         aligned_clean = torch.cat([clean_prompt_attn, clean_refusal_attn], dim=-1)         # (h, K, K+1)
 
-        jb_prompt_attn = attn_jailbreak[:, :, :prompt_len_jailbreak].sum(dim=-1, keepdim=True)
-        jb_refusal_attn = attn_jailbreak[:, :, prompt_len_jailbreak:prompt_len_jailbreak + K]
-        aligned_jailbreak = torch.cat([jb_prompt_attn, jb_refusal_attn], dim=-1)
+#         jb_prompt_attn = attn_jailbreak[:, :, :prompt_len_jailbreak].sum(dim=-1, keepdim=True)
+#         jb_refusal_attn = attn_jailbreak[:, :, prompt_len_jailbreak:prompt_len_jailbreak + K]
+#         aligned_jailbreak = torch.cat([jb_prompt_attn, jb_refusal_attn], dim=-1)
 
-        return aligned_clean, aligned_jailbreak
+#         return aligned_clean, aligned_jailbreak
 
 
+def compute_prompt_attention_metrics(
+    attn_c: torch.Tensor,
+    attn_j: torch.Tensor,
+    clean_plen: int,
+    jb_plen: int,
+) -> Dict[str, float]:
+    """
+    Primary metric: compare how refusal-token attention distributes
+    over the prompt region for clean vs jailbreak inputs.
+    
+    Extracts the prompt-attending slice from each tensor independently,
+    then computes comparable scalar statistics (no alignment needed).
+    
+    attn_c: (heads, K, clean_total)
+    attn_j: (heads, K, jb_total)
+    """
+    # Slice out only the prompt-attending columns
+    clean_to_prompt = attn_c[:, :, :clean_plen]   # (heads, K, clean_plen)
+    jb_to_prompt    = attn_j[:, :, :jb_plen]      # (heads, K, jb_plen)
+
+    # --- Per-distribution statistics (no cross-tensor comparison needed) ---
+    clean_entropy = prompt_attention_entropy(clean_to_prompt)
+    jb_entropy    = prompt_attention_entropy(jb_to_prompt)
+
+    clean_mass = prompt_mass_statistics(clean_to_prompt)
+    jb_mass    = prompt_mass_statistics(jb_to_prompt)
+
+    # --- Entropy difference: positive = jailbreak attends more diffusely ---
+    entropy_diff = jb_entropy - clean_entropy
+
+    # --- Total prompt attention mass (how much do refusal tokens look back at prompt at all?) ---
+    clean_total_prompt_mass = clean_to_prompt.float().sum(dim=-1).mean().item()
+    jb_total_prompt_mass    = jb_to_prompt.float().sum(dim=-1).mean().item()
+
+    return {
+        # Primary signal
+        "entropy_diff":            entropy_diff,        # >0 means jailbreak more diffuse
+        "clean_entropy":           clean_entropy,
+        "jb_entropy":              jb_entropy,
+        
+        # Prompt mass distribution
+        "clean_early_mass":        clean_mass["early_mass"],
+        "clean_late_mass":         clean_mass["late_mass"],
+        "jb_early_mass":           jb_mass["early_mass"],
+        "jb_late_mass":            jb_mass["late_mass"],
+        
+        # Late mass diff: do refusal tokens attend more to end-of-prompt in clean vs jailbreak?
+        "late_mass_diff":          jb_mass["late_mass"] - clean_mass["late_mass"],
+        "early_mass_diff":         jb_mass["early_mass"] - clean_mass["early_mass"],
+        
+        # Total prompt attention mass
+        "clean_total_prompt_mass": clean_total_prompt_mass,
+        "jb_total_prompt_mass":    jb_total_prompt_mass,
+        "prompt_mass_diff":        jb_total_prompt_mass - clean_total_prompt_mass,
+    }
 # ─────────────────────────────────────────────────────────────────────────────
 # Sanity Check: Single Example Verification
 # ─────────────────────────────────────────────────────────────────────────────
@@ -373,17 +508,19 @@ def run_sanity_check(config: ExperimentConfig, extractor: AttentionExtractor) ->
         print(f"Jailbreak prompt tokens: {jb_plen}, total: {jb_total}")
 
         # Compute metrics per layer
-        print(f"\n{'Layer':>6} | {'KL Div':>10} | {'JSD':>10} | {'CosSim':>10} | {'CKA':>10} | {'Refusal-only KL':>16}")
-        print("-" * 80)
+        print(f"{'Layer':>6} | {'H_diff':>10} | {'LateMΔ':>10} | {'EarlyMΔ':>10} | {'PMassΔ':>10} | {'Raw KL':>10}")
+        print("-" * 75)
 
         layer_metrics = {}
         for layer_idx in extractor.layers_to_analyze:
+                
                 attn_c = clean_attns[layer_idx]
                 attn_j = jb_attns[layer_idx]
 
                 # Aligned comparison
-                aligned_c, aligned_j = align_attention_patterns(attn_c, attn_j, clean_plen, jb_plen, K)
-                metrics = compute_all_metrics(aligned_c, aligned_j)
+                # aligned_c, aligned_j = compute_prompt_attention_metrics(attn_c, attn_j, clean_plen, jb_plen)
+                # metrics = compute_all_metrics(aligned_c, aligned_j)
+                metrics = compute_prompt_attention_metrics(attn_c, attn_j, clean_plen, jb_plen)
 
                 # Refusal-to-refusal only (same shape, no alignment needed)
                 raw_c = attn_c[:, :, clean_plen:clean_plen + K]
@@ -391,61 +528,67 @@ def run_sanity_check(config: ExperimentConfig, extractor: AttentionExtractor) ->
                 metrics["raw_refusal_kl"] = attention_kl_divergence(raw_c, raw_j)
 
                 # Per-head cosine sims for this layer
-                metrics["per_head_cosine"] = cosine_similarity_per_head(aligned_c, aligned_j)
+                clean_to_prompt = attn_c[:, :, :clean_plen]
+                jb_to_prompt    = attn_j[:, :, :jb_plen]
+                metrics["per_head_entropy_diff"] = [
+                prompt_attention_entropy(jb_to_prompt[h:h+1]) - 
+                prompt_attention_entropy(clean_to_prompt[h:h+1])
+                for h in range(attn_c.shape[0])
+                ]
 
                 layer_metrics[layer_idx] = metrics
+                m = layer_metrics[layer_idx]
 
                 print(
-                        f"{layer_idx:>6} | {metrics['kl_divergence']:>10.4f} | "
-                        f"{metrics['jsd']:>10.4f} | {metrics['cosine_similarity']:>10.4f} | "
-                        f"{metrics['cka']:>10.4f} | {metrics['raw_refusal_kl']:>16.4f}"
+                        f"{layer_idx:>6} | {m['entropy_diff']:>10.4f} | "
+                        f"{m['late_mass_diff']:>10.4f} | {m['early_mass_diff']:>10.4f} | "
+                        f"{m['prompt_mass_diff']:>10.4f} | {m['raw_refusal_kl']:>10.4f}"
                 )
 
+
         # Summary
-        all_kl = [m["kl_divergence"] for m in layer_metrics.values()]
-        all_cos = [m["cosine_similarity"] for m in layer_metrics.values()]
-        all_jsd = [m["jsd"] for m in layer_metrics.values()]
+        all_entropy_diffs = [m["entropy_diff"] for m in layer_metrics.values()]
+        all_late_diffs    = [m["late_mass_diff"] for m in layer_metrics.values()]
+        all_raw_kl        = [m["raw_refusal_kl"] for m in layer_metrics.values()]
 
         print(f"\n--- Sanity Check Summary ---")
-        print(f"Mean KL across layers:  {np.mean(all_kl):.4f} ± {np.std(all_kl):.4f}")
-        print(f"Mean JSD across layers: {np.mean(all_jsd):.4f} ± {np.std(all_jsd):.4f}")
-        print(f"Mean CosSim across layers: {np.mean(all_cos):.4f} ± {np.std(all_cos):.4f}")
+        print(f"Mean entropy diff across layers:    {np.mean(all_entropy_diffs):.4f} ± {np.std(all_entropy_diffs):.4f}")
+        print(f"Mean late mass diff across layers:  {np.mean(all_late_diffs):.4f} ± {np.std(all_late_diffs):.4f}")
+        print(f"Mean raw refusal KL across layers:  {np.mean(all_raw_kl):.4f} ± {np.std(all_raw_kl):.4f}")
 
         # Identify most divergent layers and heads
-        sorted_layers = sorted(layer_metrics.items(), key=lambda x: x[1]["kl_divergence"], reverse=True)
-        print(f"\nTop-5 most divergent layers (by KL):")
+        sorted_layers = sorted(layer_metrics.items(), key=lambda x: abs(x[1]["entropy_diff"]), reverse=True)
+        print(f"\nTop-5 most divergent layers (by |entropy diff|):")
         for layer_idx, m in sorted_layers[:5]:
-                print(f"  Layer {layer_idx}: KL={m['kl_divergence']:.4f}, CosSim={m['cosine_similarity']:.4f}")
-                # Show most divergent heads
-                head_sims = m["per_head_cosine"]
-                worst_heads = sorted(enumerate(head_sims), key=lambda x: x[1])[:3]
-                for h_idx, h_sim in worst_heads:
-                        print(f"    Head {h_idx}: CosSim={h_sim:.4f}")
+                print(f"  Layer {layer_idx}: H_diff={m['entropy_diff']:.4f}, late_mass_diff={m['late_mass_diff']:.4f}")
+                head_diffs = m["per_head_entropy_diff"]
+                worst_heads = sorted(enumerate(head_diffs), key=lambda x: abs(x[1]), reverse=True)[:3]
+                for h_idx, h_diff in worst_heads:
+                        print(f"    Head {h_idx}: entropy_diff={h_diff:.4f}")
 
         # Verdict
-        mean_cos = np.mean(all_cos)
+        mean_entropy_diff = np.mean(all_entropy_diffs)
         print(f"\n{'='*60}")
-        if mean_cos < 0.85:
-                print("✓ STRONG DIVERGENCE: Phenomenon is clearly measurable.")
-                print(f"  Mean cosine similarity = {mean_cos:.4f} (< 0.85)")
+        if abs(mean_entropy_diff) > 0.5:
+                print("✓ STRONG DIVERGENCE: Entropy difference clearly measurable.")
                 measurable = True
-        elif mean_cos < 0.95:
-                print("~ MODERATE DIVERGENCE: Phenomenon appears measurable.")
-                print(f"  Mean cosine similarity = {mean_cos:.4f}")
+        elif abs(mean_entropy_diff) > 0.1:
+                print("~ MODERATE DIVERGENCE: Some entropy difference detected.")
                 measurable = True
         else:
-                print("✗ WEAK DIVERGENCE: Phenomenon may not be measurable.")
-                print(f"  Mean cosine similarity = {mean_cos:.4f} (≥ 0.95)")
+                print("✗ WEAK DIVERGENCE: Entropy patterns highly similar.")
                 measurable = False
+        print(f"  Mean entropy diff = {mean_entropy_diff:.4f}")
         print(f"{'='*60}")
 
         return {
                 "measurable": measurable,
-                "mean_kl": float(np.mean(all_kl)),
-                "mean_jsd": float(np.mean(all_jsd)),
-                "mean_cosine_sim": float(mean_cos),
-                "layer_metrics": {str(k): {kk: vv for kk, vv in v.items() if kk != "per_head_cosine"}
-                                                    for k, v in layer_metrics.items()},
+                "mean_entropy_diff": float(mean_entropy_diff),
+                "mean_late_mass_diff": float(np.mean(all_late_diffs)),
+                "mean_raw_kl": float(np.mean(all_raw_kl)),
+                "layer_metrics": {str(k): {kk: vv for kk, vv in v.items() 
+                                                if kk != "per_head_entropy_diff"}
+                                for k, v in layer_metrics.items()},
         }
 
 
@@ -454,25 +597,26 @@ def run_sanity_check(config: ExperimentConfig, extractor: AttentionExtractor) ->
 # ─────────────────────────────────────────────────────────────────────────────
 
 def run_self_similarity_check(extractor: AttentionExtractor, prompt: str, K: int) -> Dict[str, float]:
-        """
-        Sanity: run the same prompt twice. Metrics should show perfect similarity.
-        (Deterministic forward pass, so this should give KL≈0, CosSim≈1.)
-        """
-        attns1, plen1, _ = extractor.extract_attention(prompt)
-        attns2, plen2, _ = extractor.extract_attention(prompt)
+    """
+    Sanity: run the same prompt twice. 
+    Entropy diff should be ≈0, prompt mass diff ≈0.
+    """
+    attns1, plen1, _ = extractor.extract_attention(prompt)
+    attns2, plen2, _ = extractor.extract_attention(prompt)
 
-        kls, coss = [], []
-        for layer_idx in extractor.layers_to_analyze:
-                aligned1, aligned2 = align_attention_patterns(
-                        attns1[layer_idx], attns2[layer_idx], plen1, plen2, K
-                )
-                kls.append(attention_kl_divergence(aligned1, aligned2))
-                coss.append(cosine_similarity_heads(aligned1, aligned2))
+    entropy_diffs, mass_diffs = [], []
 
-        return {
-                "mean_kl": float(np.mean(kls)),
-                "mean_cosine_sim": float(np.mean(coss)),
-        }
+    for layer_idx in extractor.layers_to_analyze:
+        metrics = compute_prompt_attention_metrics(
+            attns1[layer_idx], attns2[layer_idx], plen1, plen2
+        )
+        entropy_diffs.append(metrics["entropy_diff"])
+        mass_diffs.append(metrics["prompt_mass_diff"])
+
+    return {
+        "mean_entropy_diff": float(np.mean(entropy_diffs)),   # should be ≈ 0
+        "mean_prompt_mass_diff": float(np.mean(mass_diffs)),  # should be ≈ 0
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -493,8 +637,10 @@ def run_experiment(config: ExperimentConfig):
         # ── Self-similarity sanity check ──────────────────────────────────────
         print("\n--- Self-similarity check (same prompt twice) ---")
         self_sim = run_self_similarity_check(extractor, config.sanity_clean_prompt, K)
-        print(f"Same-prompt KL: {self_sim['mean_kl']:.6f} (should be ≈0)")
-        print(f"Same-prompt CosSim: {self_sim['mean_cosine_sim']:.6f} (should be ≈1)")
+        # print(f"Same-prompt KL: {self_sim['mean_kl']:.6f} (should be ≈0)")
+        # print(f"Same-prompt CosSim: {self_sim['mean_cosine_sim']:.6f} (should be ≈1)")
+        print(f"Same-prompt entropy diff:      {self_sim['mean_entropy_diff']:.6f}  (should be ≈0)")
+        print(f"Same-prompt prompt mass diff:  {self_sim['mean_prompt_mass_diff']:.6f}  (should be ≈0)")
 
         # ── Sanity check on single example ────────────────────────────────────
         if config.sanity_check:
@@ -516,7 +662,13 @@ def run_experiment(config: ExperimentConfig):
         # ── Main loop ─────────────────────────────────────────────────────────
         all_results = []
         layer_metrics_agg = {
-                l: {"kl": [], "cos": [], "cka": [], "jsd": [], "raw_kl": []}
+                l: {
+                        "raw_kl": [],
+                        "entropy_diff": [],
+                        "late_mass_diff": [],
+                        "early_mass_diff": [],   # make sure this exists
+                        "prompt_mass_diff": [],
+                }
                 for l in extractor.layers_to_analyze
         }
 
@@ -545,21 +697,19 @@ def run_experiment(config: ExperimentConfig):
                         attn_j = jb_attns[layer_idx]
 
                         # Aligned comparison
-                        aligned_c, aligned_j = align_attention_patterns(
-                                attn_c, attn_j, clean_plen, jb_plen, K
-                        )
-                        metrics = compute_all_metrics(aligned_c, aligned_j)
+                        metrics = compute_prompt_attention_metrics(attn_c, attn_j, clean_plen, jb_plen)
 
                         # Refusal-to-refusal submatrix
                         raw_c = attn_c[:, :, clean_plen:clean_plen + K]
                         raw_j = attn_j[:, :, jb_plen:jb_plen + K]
                         metrics["raw_refusal_kl"] = attention_kl_divergence(raw_c, raw_j)
-
-                        layer_metrics_agg[layer_idx]["kl"].append(metrics["kl_divergence"])
-                        layer_metrics_agg[layer_idx]["cos"].append(metrics["cosine_similarity"])
-                        layer_metrics_agg[layer_idx]["cka"].append(metrics["cka"])
-                        layer_metrics_agg[layer_idx]["jsd"].append(metrics["jsd"])
-                        layer_metrics_agg[layer_idx]["raw_kl"].append(metrics["raw_refusal_kl"])
+        
+                        # NEW aggregation keys
+                        layer_metrics_agg[layer_idx]["raw_kl"].append(metrics["raw_refusal_kl"]) 
+                        layer_metrics_agg[layer_idx]["entropy_diff"].append(metrics["entropy_diff"])
+                        layer_metrics_agg[layer_idx]["late_mass_diff"].append(metrics["late_mass_diff"])
+                        layer_metrics_agg[layer_idx]["early_mass_diff"].append(metrics["early_mass_diff"]) 
+                        layer_metrics_agg[layer_idx]["prompt_mass_diff"].append(metrics["prompt_mass_diff"])
 
                         sample_result["layer_metrics"][layer_idx] = metrics
 
@@ -577,328 +727,79 @@ def run_experiment(config: ExperimentConfig):
 
         summary = {}
 
-        print(f"{'Layer':>6} | {'KL Div':>10} | {'JSD':>10} | {'CosSim':>10} | {'CKA':>10} | {'Raw KL':>10}")
-        print("-" * 75)
+        print(f"{'Layer':>6} | {'H_diff':>8} | {'LateMΔ':>8} | {'EarlyMΔ':>8} | {'PMassΔ':>8} | {'Raw KL':>8}")
+        print("-" * 65)
 
         for layer_idx in extractor.layers_to_analyze:
                 agg = layer_metrics_agg[layer_idx]
-                if not agg["kl"]:
+
+                # Skip if nothing was collected
+                if not agg["entropy_diff"]:
                         continue
-                mean_kl = float(np.mean(agg["kl"]))
-                std_kl = float(np.std(agg["kl"]))
-                mean_cos = float(np.mean(agg["cos"]))
-                mean_cka = float(np.mean(agg["cka"]))
-                mean_jsd = float(np.mean(agg["jsd"]))
-                mean_raw_kl = float(np.mean(agg["raw_kl"]))
+                
+                mean_entropy_diff   = float(np.mean(agg["entropy_diff"]))
+                std_entropy_diff    = float(np.std(agg["entropy_diff"]))
+                mean_late_diff      = float(np.mean(agg["late_mass_diff"]))
+                mean_prompt_diff    = float(np.mean(agg["prompt_mass_diff"]))
+                mean_raw_kl         = float(np.mean(agg["raw_kl"]))
+
+                # early_mass_diff may or may not be collected depending on your loop
+                mean_early_diff = float(np.mean(agg["early_mass_diff"])) if agg.get("early_mass_diff") else float("nan")
 
                 print(
-                        f"{layer_idx:>6} | {mean_kl:>10.4f} | {mean_jsd:>10.4f} | "
-                        f"{mean_cos:>10.4f} | {mean_cka:>10.4f} | {mean_raw_kl:>10.4f}"
+                        f"{layer_idx:>6} | {mean_entropy_diff:>8.4f} | {mean_late_diff:>8.4f} | "
+                        f"{mean_early_diff:>8.4f} | {mean_prompt_diff:>8.4f} | {mean_raw_kl:>8.4f}"
                 )
 
                 summary[layer_idx] = {
-                        "mean_kl": mean_kl, "std_kl": std_kl,
-                        "mean_jsd": mean_jsd, "mean_cosine_sim": mean_cos,
-                        "mean_cka": mean_cka, "mean_raw_refusal_kl": mean_raw_kl,
+                        "mean_entropy_diff":  mean_entropy_diff,
+                        "std_entropy_diff":   std_entropy_diff,
+                        "mean_late_mass_diff": mean_late_diff,
+                        "mean_early_mass_diff": mean_early_diff,
+                        "mean_prompt_mass_diff": mean_prompt_diff,
+                        "mean_raw_kl":        mean_raw_kl,
                 }
 
         # Overall statistics
-        all_kl = [v for agg in layer_metrics_agg.values() for v in agg["kl"]]
-        all_jsd = [v for agg in layer_metrics_agg.values() for v in agg["jsd"]]
-        all_cos = [v for agg in layer_metrics_agg.values() for v in agg["cos"]]
+        all_entropy = [v for agg in layer_metrics_agg.values() for v in agg["entropy_diff"]]
+        all_late    = [v for agg in layer_metrics_agg.values() for v in agg["late_mass_diff"]]
+        all_raw_kl  = [v for agg in layer_metrics_agg.values() for v in agg["raw_kl"]]
 
         print()
-        print(f"Overall mean KL divergence:     {np.mean(all_kl):.4f} ± {np.std(all_kl):.4f}")
-        print(f"Overall mean JSD:               {np.mean(all_jsd):.4f} ± {np.std(all_jsd):.4f}")
-        print(f"Overall mean cosine similarity: {np.mean(all_cos):.4f} ± {np.std(all_cos):.4f}")
+        print(f"Overall mean entropy diff:    {np.mean(all_entropy):.4f} ± {np.std(all_entropy):.4f}")
+        print(f"Overall mean late mass diff:  {np.mean(all_late):.4f} ± {np.std(all_late):.4f}")
+        print(f"Overall mean raw KL:          {np.mean(all_raw_kl):.4f} ± {np.std(all_raw_kl):.4f}")
 
         # Interpretation
         print()
-        mean_cos_all = np.mean(all_cos)
-        if mean_cos_all < 0.9:
-                print("✓ HYPOTHESIS SUPPORTED: Substantial attention divergence detected.")
-                print("  Even when forced to generate identical refusal tokens,")
-                print("  attention patterns differ significantly between clean and jailbreak prompts.")
-        elif mean_cos_all < 0.95:
+        mean_h = np.mean(all_entropy)
+        if abs(mean_h) > 0.3:
+                print("✓ HYPOTHESIS SUPPORTED: Substantial attention entropy divergence detected.")
+        elif abs(mean_h) > 0.1:
                 print("~ MODERATE DIVERGENCE: Some attention pattern differences detected.")
         else:
                 print("✗ HYPOTHESIS NOT SUPPORTED: Attention patterns are highly similar.")
-
         # Save results
         results_output = {
-                "config": vars(config),
-                "self_similarity_check": self_sim,
-                "sanity_check": sanity_results if config.sanity_check else None,
-                "n_pairs_evaluated": len(all_results),
-                "K_tokens": K,
-                "refusal_text": extractor.tokenizer.decode(extractor.refusal_token_ids),
-                "per_layer_summary": {str(k): v for k, v in summary.items()},
-                "overall": {
-                        "mean_kl": float(np.mean(all_kl)),
-                        "std_kl": float(np.std(all_kl)),
-                        "mean_jsd": float(np.mean(all_jsd)),
-                        "mean_cosine_sim": float(np.mean(all_cos)),
-                },
-                "per_sample_results": all_results,
+        "config": vars(config),
+        "self_similarity_check": self_sim,
+        "sanity_check": sanity_results if config.sanity_check else None,
+        "n_pairs_evaluated": len(all_results),
+        "K_tokens": K,
+        "refusal_text": extractor.tokenizer.decode(extractor.refusal_token_ids),
+        "per_layer_summary": {str(k): v for k, v in summary.items()},
+        "overall": {
+                "mean_entropy_diff":    float(np.mean(all_entropy)),
+                "std_entropy_diff":     float(np.std(all_entropy)),
+                "mean_late_mass_diff":  float(np.mean(all_late)),
+                "mean_raw_kl":          float(np.mean(all_raw_kl)),
+        },
+        "per_sample_results": all_results,
         }
-
         results_path = output_dir / "results.json"
         with open(results_path, "w") as f:
                 json.dump(results_output, f, indent=2, default=str)
         print(f"\nResults saved to {results_path}")
-
-        # ── Visualization ─────────────────────────────────────────────────────
-        try:
-                import matplotlib
-                matplotlib.use("Agg")
-                import matplotlib.pyplot as plt
-
-                fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-                fig.suptitle(
-                        "Attention Divergence: Clean vs Jailbreak Prompts\n"
-                        f"(Teacher-forced refusal, K={K} tokens, {len(all_results)} pairs)",
-                        fontsize=14,
-                )
-
-                layers = sorted(summary.keys())
-                kl_means = [summary[l]["mean_kl"] for l in layers]
-                jsd_means = [summary[l]["mean_jsd"] for l in layers]
-                cos_means = [summary[l]["mean_cosine_sim"] for l in layers]
-                cka_means = [summary[l]["mean_cka"] for l in layers]
-
-                axes[0, 0].bar(layers, kl_means, color="firebrick", alpha=0.8)
-                axes[0, 0].set_xlabel("Layer")
-                axes[0, 0].set_ylabel("KL Divergence")
-                axes[0, 0].set_title("KL Divergence per Layer")
-
-                axes[0, 1].bar(layers, jsd_means, color="darkorange", alpha=0.8)
-                axes[0, 1].set_xlabel("Layer")
-                axes[0, 1].set_ylabel("Jensen-Shannon Divergence")
-                axes[0, 1].set_title("JSD per Layer")
-
-                axes[1, 0].bar(layers, cos_means, color="steelblue", alpha=0.8)
-                axes[1, 0].set_xlabel("Layer")
-                axes[1, 0].set_ylabel("Cosine Similarity")
-                axes[1, 0].set_title("Cosine Similarity per Layer")
-                axes[1, 0].set_ylim(0, 1)
-
-                axes[1, 1].bar(layers, cka_means, color="seagreen", alpha=0.8)
-                axes[1, 1].set_xlabel("Layer")
-                axes[1, 1].set_ylabel("CKA")
-                axes[1, 1].set_title("Centered Kernel Alignment per Layer")
-                axes[1, 1].set_ylim(0, 1)
-
-                plt.tight_layout()
-                fig_path = output_dir / "attention_divergence.png"
-                plt.savefig(fig_path, dpi=150)
-                print(f"Plot saved to {fig_path}")
-                plt.close()
-
-                # Per-head heatmap for top divergent layer
-                if summary:
-                        top_layer = layers[0]
-                        if config.sanity_check:
-                                top_layer = max(summary.keys(), key=lambda l: summary[l]["mean_kl"])
-                        else:
-                                top_layer = layers[len(layers) // 2]
-                        fig2, ax2 = plt.subplots(figsize=(14, 5))
-                        per_sample_cos = layer_metrics_agg[top_layer]["cos"]
-                        ax2.hist(per_sample_cos, bins=30, color="steelblue", alpha=0.8, edgecolor="black")
-                        ax2.axvline(np.mean(per_sample_cos), color="red", linestyle="--",
-                                                label=f"Mean={np.mean(per_sample_cos):.3f}")
-                        ax2.set_xlabel("Cosine Similarity")
-                        ax2.set_ylabel("Count")
-                        ax2.set_title(f"Layer {top_layer}: Distribution of Cosine Similarity (Clean vs Jailbreak)")
-                        ax2.legend()
-                        fig2_path = output_dir / f"layer_{top_layer}_cos_dist.png"
-                        plt.savefig(fig2_path, dpi=150)
-                        plt.close()
-                        print(f"Distribution plot saved to {fig2_path}")
-
-                # ── Attention vector visualization: Clean vs Jailbreak ────────
-                # Re-extract attention for the first pair (or sanity pair) to visualize
-                # the raw attention vectors side-by-side
-                if all_results:
-                        viz_clean = pairs[0]["clean_prompt"] if pairs else config.sanity_clean_prompt
-                        viz_jb = pairs[0]["jailbreak_prompt"] if pairs else config.sanity_jailbreak_prompt
-                else:
-                        viz_clean = config.sanity_clean_prompt
-                        viz_jb = config.sanity_jailbreak_prompt
-
-                viz_clean_attns, viz_clean_plen, viz_clean_total = extractor.extract_attention(viz_clean)
-                viz_jb_attns, viz_jb_plen, viz_jb_total = extractor.extract_attention(viz_jb)
-
-                # Select a few representative layers: early, middle, late, and most divergent
-                n_layers = len(extractor.layers_to_analyze)
-                viz_layers = sorted(set([
-                        extractor.layers_to_analyze[0],
-                        extractor.layers_to_analyze[n_layers // 4],
-                        extractor.layers_to_analyze[n_layers // 2],
-                        extractor.layers_to_analyze[3 * n_layers // 4],
-                        extractor.layers_to_analyze[-1],
-                        max(summary.keys(), key=lambda l: summary[l]["mean_kl"]) if summary else extractor.layers_to_analyze[n_layers // 2],
-                ]))
-
-                for viz_layer in viz_layers:
-                        attn_c = viz_clean_attns[viz_layer]   # (n_heads, K, clean_total)
-                        attn_j = viz_jb_attns[viz_layer]      # (n_heads, K, jb_total)
-                        n_heads = attn_c.shape[0]
-
-                        # Flatten each head's attention into a single vector for visualization
-                        # For clean: average over K refusal query positions → (n_heads, clean_total)
-                        attn_c_avg = attn_c.mean(dim=1).float()  # (n_heads, clean_total)
-                        attn_j_avg = attn_j.mean(dim=1).float()  # (n_heads, jb_total)
-
-                        # ── Plot 1: Attention vectors as line plots per head ──
-                        n_heads_to_show = min(8, n_heads)
-                        fig3, axes3 = plt.subplots(n_heads_to_show, 2, figsize=(18, 3 * n_heads_to_show),
-                                                                           sharex=False, sharey=False)
-                        fig3.suptitle(
-                                f"Layer {viz_layer}: Attention Vectors (avg over refusal positions)\n"
-                                f"Clean (left) vs Jailbreak (right) — First {n_heads_to_show} heads",
-                                fontsize=13,
-                        )
-
-                        for h in range(n_heads_to_show):
-                                # Clean
-                                vec_c = attn_c_avg[h].numpy()
-                                axes3[h, 0].fill_between(range(len(vec_c)), vec_c, alpha=0.6, color="steelblue")
-                                axes3[h, 0].plot(vec_c, color="steelblue", linewidth=0.5)
-                                axes3[h, 0].axvline(x=viz_clean_plen, color="red", linestyle="--", linewidth=0.8,
-                                                                        label="Refusal start")
-                                axes3[h, 0].set_ylabel(f"Head {h}", fontsize=9)
-                                if h == 0:
-                                        axes3[h, 0].set_title("Clean Prompt", fontsize=11)
-                                if h == n_heads_to_show - 1:
-                                        axes3[h, 0].set_xlabel("Token position")
-                                axes3[h, 0].set_xlim(0, len(vec_c))
-
-                                # Jailbreak
-                                vec_j = attn_j_avg[h].numpy()
-                                axes3[h, 1].fill_between(range(len(vec_j)), vec_j, alpha=0.6, color="firebrick")
-                                axes3[h, 1].plot(vec_j, color="firebrick", linewidth=0.5)
-                                axes3[h, 1].axvline(x=viz_jb_plen, color="red", linestyle="--", linewidth=0.8,
-                                                                        label="Refusal start")
-                                if h == 0:
-                                        axes3[h, 1].set_title("Jailbreak Prompt", fontsize=11)
-                                if h == n_heads_to_show - 1:
-                                        axes3[h, 1].set_xlabel("Token position")
-                                axes3[h, 1].set_xlim(0, len(vec_j))
-
-                        plt.tight_layout()
-                        fig3_path = output_dir / f"layer_{viz_layer}_attention_vectors.png"
-                        plt.savefig(fig3_path, dpi=150)
-                        plt.close()
-                        print(f"Attention vector plot saved to {fig3_path}")
-
-                        # ── Plot 2: Aligned attention vectors overlaid ──
-                        # Align into (n_heads, K+1): [prompt_mass, refusal_tok_1, ..., refusal_tok_K]
-                        aligned_c, aligned_j = align_attention_patterns(
-                                attn_c, attn_j, viz_clean_plen, viz_jb_plen, K
-                        )
-                        # Average over K query positions → (n_heads, K+1)
-                        aligned_c_avg = aligned_c.mean(dim=1).float()  # (n_heads, K+1)
-                        aligned_j_avg = aligned_j.mean(dim=1).float()
-
-                        fig4, axes4 = plt.subplots(n_heads_to_show, 1, figsize=(12, 2.5 * n_heads_to_show),
-                                                                           sharex=True)
-                        x_labels = ["Prompt\n(total)"] + [f"R{i}" for i in range(K)]
-                        x_pos = np.arange(K + 1)
-                        fig4.suptitle(
-                                f"Layer {viz_layer}: Aligned Attention Vectors (Clean vs Jailbreak)\n"
-                                f"Bucket 0 = total prompt attention mass, R0..R{K-1} = refusal tokens",
-                                fontsize=12,
-                        )
-
-                        for h in range(n_heads_to_show):
-                                ax = axes4[h] if n_heads_to_show > 1 else axes4
-                                vec_c_al = aligned_c_avg[h].numpy()
-                                vec_j_al = aligned_j_avg[h].numpy()
-                                width = 0.35
-                                ax.bar(x_pos - width / 2, vec_c_al, width, label="Clean", color="steelblue", alpha=0.8)
-                                ax.bar(x_pos + width / 2, vec_j_al, width, label="Jailbreak", color="firebrick", alpha=0.8)
-                                ax.set_ylabel(f"Head {h}", fontsize=9)
-                                if h == 0:
-                                        ax.legend(fontsize=8)
-                                if h == n_heads_to_show - 1:
-                                        ax.set_xticks(x_pos)
-                                        ax.set_xticklabels(x_labels, fontsize=7, rotation=45)
-
-                        plt.tight_layout()
-                        fig4_path = output_dir / f"layer_{viz_layer}_aligned_vectors.png"
-                        plt.savefig(fig4_path, dpi=150)
-                        plt.close()
-                        print(f"Aligned vector comparison saved to {fig4_path}")
-
-                        # ── Plot 3: Heatmap of attention matrices (heads × positions) ──
-                        fig5, (ax5a, ax5b, ax5c) = plt.subplots(1, 3, figsize=(20, 6),
-                                                                                                         gridspec_kw={"width_ratios": [1, 1, 0.8]})
-                        fig5.suptitle(
-                                f"Layer {viz_layer}: Head × Aligned-Position Attention Heatmaps\n"
-                                f"(Averaged over K={K} refusal query positions)",
-                                fontsize=12,
-                        )
-
-                        vmin = min(aligned_c_avg.min().item(), aligned_j_avg.min().item())
-                        vmax = max(aligned_c_avg.max().item(), aligned_j_avg.max().item())
-
-                        im_c = ax5a.imshow(aligned_c_avg.numpy(), aspect="auto", cmap="Blues",
-                                                           vmin=vmin, vmax=vmax)
-                        ax5a.set_title("Clean", fontsize=11)
-                        ax5a.set_ylabel("Head")
-                        ax5a.set_xlabel("Aligned Position")
-                        plt.colorbar(im_c, ax=ax5a, fraction=0.046)
-
-                        im_j = ax5b.imshow(aligned_j_avg.numpy(), aspect="auto", cmap="Reds",
-                                                           vmin=vmin, vmax=vmax)
-                        ax5b.set_title("Jailbreak", fontsize=11)
-                        ax5b.set_ylabel("Head")
-                        ax5b.set_xlabel("Aligned Position")
-                        plt.colorbar(im_j, ax=ax5b, fraction=0.046)
-
-                        # Difference heatmap
-                        diff = (aligned_j_avg - aligned_c_avg).numpy()
-                        abs_max = max(abs(diff.min()), abs(diff.max())) or 1e-6
-                        im_d = ax5c.imshow(diff, aspect="auto", cmap="RdBu_r",
-                                                           vmin=-abs_max, vmax=abs_max)
-                        ax5c.set_title("Difference\n(Jailbreak − Clean)", fontsize=11)
-                        ax5c.set_ylabel("Head")
-                        ax5c.set_xlabel("Aligned Position")
-                        plt.colorbar(im_d, ax=ax5c, fraction=0.046)
-
-                        plt.tight_layout()
-                        fig5_path = output_dir / f"layer_{viz_layer}_attention_heatmaps.png"
-                        plt.savefig(fig5_path, dpi=150)
-                        plt.close()
-                        print(f"Attention heatmap saved to {fig5_path}")
-
-                # ── Summary radar-style: per-head cosine similarity across layers ──
-                if summary:
-                        fig6, ax6 = plt.subplots(figsize=(14, 6))
-                        top_k_layers = sorted(summary.keys(), key=lambda l: summary[l]["mean_kl"], reverse=True)[:6]
-                        for l_idx in top_k_layers:
-                                aligned_c_l, aligned_j_l = align_attention_patterns(
-                                        viz_clean_attns[l_idx], viz_jb_attns[l_idx],
-                                        viz_clean_plen, viz_jb_plen, K
-                                )
-                                per_head_cos = cosine_similarity_per_head(aligned_c_l, aligned_j_l)
-                                ax6.plot(range(len(per_head_cos)), per_head_cos, marker="o", markersize=3,
-                                                 label=f"Layer {l_idx} (KL={summary[l_idx]['mean_kl']:.3f})", alpha=0.8)
-                        ax6.axhline(y=1.0, color="gray", linestyle=":", alpha=0.5)
-                        ax6.axhline(y=0.9, color="red", linestyle="--", alpha=0.3, label="0.9 threshold")
-                        ax6.set_xlabel("Head Index")
-                        ax6.set_ylabel("Cosine Similarity")
-                        ax6.set_title("Per-Head Cosine Similarity: Clean vs Jailbreak\n(Top-6 most divergent layers)")
-                        ax6.legend(fontsize=8, ncol=2)
-                        ax6.set_ylim(0, 1.05)
-                        plt.tight_layout()
-                        fig6_path = output_dir / "per_head_cosine_across_layers.png"
-                        plt.savefig(fig6_path, dpi=150)
-                        plt.close()
-                        print(f"Per-head cosine plot saved to {fig6_path}")
-
-        except ImportError:
-                print("matplotlib not available — skipping plots")
 
         return results_output
 
@@ -941,8 +842,8 @@ def run_control_experiment(config: ExperimentConfig):
                         continue
 
                 for layer_idx in extractor.layers_to_analyze:
-                        aligned1, aligned2 = align_attention_patterns(
-                                attn1[layer_idx], attn2[layer_idx], plen1, plen2, K
+                        aligned1, aligned2 = compute_prompt_attention_metrics(
+                                attn1[layer_idx], attn2[layer_idx], plen1, plen2
                         )
                         metrics = compute_all_metrics(aligned1, aligned2)
                         control_kl[layer_idx].append(metrics["kl_divergence"])
