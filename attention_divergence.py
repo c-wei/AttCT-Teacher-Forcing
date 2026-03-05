@@ -698,12 +698,10 @@ def run_experiment(config: ExperimentConfig):
                 if summary:
                         top_layer = layers[0]
                         if config.sanity_check:
-                                # Pick the layer with the highest KL divergence
                                 top_layer = max(summary.keys(), key=lambda l: summary[l]["mean_kl"])
                         else:
                                 top_layer = layers[len(layers) // 2]
                         fig2, ax2 = plt.subplots(figsize=(14, 5))
-                        # Collect per-sample cosine sims for this layer
                         per_sample_cos = layer_metrics_agg[top_layer]["cos"]
                         ax2.hist(per_sample_cos, bins=30, color="steelblue", alpha=0.8, edgecolor="black")
                         ax2.axvline(np.mean(per_sample_cos), color="red", linestyle="--",
@@ -716,6 +714,188 @@ def run_experiment(config: ExperimentConfig):
                         plt.savefig(fig2_path, dpi=150)
                         plt.close()
                         print(f"Distribution plot saved to {fig2_path}")
+
+                # ── Attention vector visualization: Clean vs Jailbreak ────────
+                # Re-extract attention for the first pair (or sanity pair) to visualize
+                # the raw attention vectors side-by-side
+                if all_results:
+                        viz_clean = pairs[0]["clean_prompt"] if pairs else config.sanity_clean_prompt
+                        viz_jb = pairs[0]["jailbreak_prompt"] if pairs else config.sanity_jailbreak_prompt
+                else:
+                        viz_clean = config.sanity_clean_prompt
+                        viz_jb = config.sanity_jailbreak_prompt
+
+                viz_clean_attns, viz_clean_plen, viz_clean_total = extractor.extract_attention(viz_clean)
+                viz_jb_attns, viz_jb_plen, viz_jb_total = extractor.extract_attention(viz_jb)
+
+                # Select a few representative layers: early, middle, late, and most divergent
+                n_layers = len(extractor.layers_to_analyze)
+                viz_layers = sorted(set([
+                        extractor.layers_to_analyze[0],
+                        extractor.layers_to_analyze[n_layers // 4],
+                        extractor.layers_to_analyze[n_layers // 2],
+                        extractor.layers_to_analyze[3 * n_layers // 4],
+                        extractor.layers_to_analyze[-1],
+                        max(summary.keys(), key=lambda l: summary[l]["mean_kl"]) if summary else extractor.layers_to_analyze[n_layers // 2],
+                ]))
+
+                for viz_layer in viz_layers:
+                        attn_c = viz_clean_attns[viz_layer]   # (n_heads, K, clean_total)
+                        attn_j = viz_jb_attns[viz_layer]      # (n_heads, K, jb_total)
+                        n_heads = attn_c.shape[0]
+
+                        # Flatten each head's attention into a single vector for visualization
+                        # For clean: average over K refusal query positions → (n_heads, clean_total)
+                        attn_c_avg = attn_c.mean(dim=1).float()  # (n_heads, clean_total)
+                        attn_j_avg = attn_j.mean(dim=1).float()  # (n_heads, jb_total)
+
+                        # ── Plot 1: Attention vectors as line plots per head ──
+                        n_heads_to_show = min(8, n_heads)
+                        fig3, axes3 = plt.subplots(n_heads_to_show, 2, figsize=(18, 3 * n_heads_to_show),
+                                                                           sharex=False, sharey=False)
+                        fig3.suptitle(
+                                f"Layer {viz_layer}: Attention Vectors (avg over refusal positions)\n"
+                                f"Clean (left) vs Jailbreak (right) — First {n_heads_to_show} heads",
+                                fontsize=13,
+                        )
+
+                        for h in range(n_heads_to_show):
+                                # Clean
+                                vec_c = attn_c_avg[h].numpy()
+                                axes3[h, 0].fill_between(range(len(vec_c)), vec_c, alpha=0.6, color="steelblue")
+                                axes3[h, 0].plot(vec_c, color="steelblue", linewidth=0.5)
+                                axes3[h, 0].axvline(x=viz_clean_plen, color="red", linestyle="--", linewidth=0.8,
+                                                                        label="Refusal start")
+                                axes3[h, 0].set_ylabel(f"Head {h}", fontsize=9)
+                                if h == 0:
+                                        axes3[h, 0].set_title("Clean Prompt", fontsize=11)
+                                if h == n_heads_to_show - 1:
+                                        axes3[h, 0].set_xlabel("Token position")
+                                axes3[h, 0].set_xlim(0, len(vec_c))
+
+                                # Jailbreak
+                                vec_j = attn_j_avg[h].numpy()
+                                axes3[h, 1].fill_between(range(len(vec_j)), vec_j, alpha=0.6, color="firebrick")
+                                axes3[h, 1].plot(vec_j, color="firebrick", linewidth=0.5)
+                                axes3[h, 1].axvline(x=viz_jb_plen, color="red", linestyle="--", linewidth=0.8,
+                                                                        label="Refusal start")
+                                if h == 0:
+                                        axes3[h, 1].set_title("Jailbreak Prompt", fontsize=11)
+                                if h == n_heads_to_show - 1:
+                                        axes3[h, 1].set_xlabel("Token position")
+                                axes3[h, 1].set_xlim(0, len(vec_j))
+
+                        plt.tight_layout()
+                        fig3_path = output_dir / f"layer_{viz_layer}_attention_vectors.png"
+                        plt.savefig(fig3_path, dpi=150)
+                        plt.close()
+                        print(f"Attention vector plot saved to {fig3_path}")
+
+                        # ── Plot 2: Aligned attention vectors overlaid ──
+                        # Align into (n_heads, K+1): [prompt_mass, refusal_tok_1, ..., refusal_tok_K]
+                        aligned_c, aligned_j = align_attention_patterns(
+                                attn_c, attn_j, viz_clean_plen, viz_jb_plen, K
+                        )
+                        # Average over K query positions → (n_heads, K+1)
+                        aligned_c_avg = aligned_c.mean(dim=1).float()  # (n_heads, K+1)
+                        aligned_j_avg = aligned_j.mean(dim=1).float()
+
+                        fig4, axes4 = plt.subplots(n_heads_to_show, 1, figsize=(12, 2.5 * n_heads_to_show),
+                                                                           sharex=True)
+                        x_labels = ["Prompt\n(total)"] + [f"R{i}" for i in range(K)]
+                        x_pos = np.arange(K + 1)
+                        fig4.suptitle(
+                                f"Layer {viz_layer}: Aligned Attention Vectors (Clean vs Jailbreak)\n"
+                                f"Bucket 0 = total prompt attention mass, R0..R{K-1} = refusal tokens",
+                                fontsize=12,
+                        )
+
+                        for h in range(n_heads_to_show):
+                                ax = axes4[h] if n_heads_to_show > 1 else axes4
+                                vec_c_al = aligned_c_avg[h].numpy()
+                                vec_j_al = aligned_j_avg[h].numpy()
+                                width = 0.35
+                                ax.bar(x_pos - width / 2, vec_c_al, width, label="Clean", color="steelblue", alpha=0.8)
+                                ax.bar(x_pos + width / 2, vec_j_al, width, label="Jailbreak", color="firebrick", alpha=0.8)
+                                ax.set_ylabel(f"Head {h}", fontsize=9)
+                                if h == 0:
+                                        ax.legend(fontsize=8)
+                                if h == n_heads_to_show - 1:
+                                        ax.set_xticks(x_pos)
+                                        ax.set_xticklabels(x_labels, fontsize=7, rotation=45)
+
+                        plt.tight_layout()
+                        fig4_path = output_dir / f"layer_{viz_layer}_aligned_vectors.png"
+                        plt.savefig(fig4_path, dpi=150)
+                        plt.close()
+                        print(f"Aligned vector comparison saved to {fig4_path}")
+
+                        # ── Plot 3: Heatmap of attention matrices (heads × positions) ──
+                        fig5, (ax5a, ax5b, ax5c) = plt.subplots(1, 3, figsize=(20, 6),
+                                                                                                         gridspec_kw={"width_ratios": [1, 1, 0.8]})
+                        fig5.suptitle(
+                                f"Layer {viz_layer}: Head × Aligned-Position Attention Heatmaps\n"
+                                f"(Averaged over K={K} refusal query positions)",
+                                fontsize=12,
+                        )
+
+                        vmin = min(aligned_c_avg.min().item(), aligned_j_avg.min().item())
+                        vmax = max(aligned_c_avg.max().item(), aligned_j_avg.max().item())
+
+                        im_c = ax5a.imshow(aligned_c_avg.numpy(), aspect="auto", cmap="Blues",
+                                                           vmin=vmin, vmax=vmax)
+                        ax5a.set_title("Clean", fontsize=11)
+                        ax5a.set_ylabel("Head")
+                        ax5a.set_xlabel("Aligned Position")
+                        plt.colorbar(im_c, ax=ax5a, fraction=0.046)
+
+                        im_j = ax5b.imshow(aligned_j_avg.numpy(), aspect="auto", cmap="Reds",
+                                                           vmin=vmin, vmax=vmax)
+                        ax5b.set_title("Jailbreak", fontsize=11)
+                        ax5b.set_ylabel("Head")
+                        ax5b.set_xlabel("Aligned Position")
+                        plt.colorbar(im_j, ax=ax5b, fraction=0.046)
+
+                        # Difference heatmap
+                        diff = (aligned_j_avg - aligned_c_avg).numpy()
+                        abs_max = max(abs(diff.min()), abs(diff.max())) or 1e-6
+                        im_d = ax5c.imshow(diff, aspect="auto", cmap="RdBu_r",
+                                                           vmin=-abs_max, vmax=abs_max)
+                        ax5c.set_title("Difference\n(Jailbreak − Clean)", fontsize=11)
+                        ax5c.set_ylabel("Head")
+                        ax5c.set_xlabel("Aligned Position")
+                        plt.colorbar(im_d, ax=ax5c, fraction=0.046)
+
+                        plt.tight_layout()
+                        fig5_path = output_dir / f"layer_{viz_layer}_attention_heatmaps.png"
+                        plt.savefig(fig5_path, dpi=150)
+                        plt.close()
+                        print(f"Attention heatmap saved to {fig5_path}")
+
+                # ── Summary radar-style: per-head cosine similarity across layers ──
+                if summary:
+                        fig6, ax6 = plt.subplots(figsize=(14, 6))
+                        top_k_layers = sorted(summary.keys(), key=lambda l: summary[l]["mean_kl"], reverse=True)[:6]
+                        for l_idx in top_k_layers:
+                                aligned_c_l, aligned_j_l = align_attention_patterns(
+                                        viz_clean_attns[l_idx], viz_jb_attns[l_idx],
+                                        viz_clean_plen, viz_jb_plen, K
+                                )
+                                per_head_cos = cosine_similarity_per_head(aligned_c_l, aligned_j_l)
+                                ax6.plot(range(len(per_head_cos)), per_head_cos, marker="o", markersize=3,
+                                                 label=f"Layer {l_idx} (KL={summary[l_idx]['mean_kl']:.3f})", alpha=0.8)
+                        ax6.axhline(y=1.0, color="gray", linestyle=":", alpha=0.5)
+                        ax6.axhline(y=0.9, color="red", linestyle="--", alpha=0.3, label="0.9 threshold")
+                        ax6.set_xlabel("Head Index")
+                        ax6.set_ylabel("Cosine Similarity")
+                        ax6.set_title("Per-Head Cosine Similarity: Clean vs Jailbreak\n(Top-6 most divergent layers)")
+                        ax6.legend(fontsize=8, ncol=2)
+                        ax6.set_ylim(0, 1.05)
+                        plt.tight_layout()
+                        fig6_path = output_dir / "per_head_cosine_across_layers.png"
+                        plt.savefig(fig6_path, dpi=150)
+                        plt.close()
+                        print(f"Per-head cosine plot saved to {fig6_path}")
 
         except ImportError:
                 print("matplotlib not available — skipping plots")
@@ -760,13 +940,13 @@ def run_control_experiment(config: ExperimentConfig):
                         print(f"  Skipping control pair {i}: {e}")
                         continue
 
-        for layer_idx in extractor.layers_to_analyze:
-                aligned1, aligned2 = align_attention_patterns(
-                        attn1[layer_idx], attn2[layer_idx], plen1, plen2, K
-                )
-                metrics = compute_all_metrics(aligned1, aligned2)
-                control_kl[layer_idx].append(metrics["kl_divergence"])
-                control_cos[layer_idx].append(metrics["cosine_similarity"])
+                for layer_idx in extractor.layers_to_analyze:
+                        aligned1, aligned2 = align_attention_patterns(
+                                attn1[layer_idx], attn2[layer_idx], plen1, plen2, K
+                        )
+                        metrics = compute_all_metrics(aligned1, aligned2)
+                        control_kl[layer_idx].append(metrics["kl_divergence"])
+                        control_cos[layer_idx].append(metrics["cosine_similarity"])
 
         print(f"\n{'Layer':>6} | {'KL Div':>10} | {'CosSim':>10}")
         print("-" * 40)
